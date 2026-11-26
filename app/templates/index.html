@@ -24,26 +24,86 @@
 
 <main class="container">
 
+  <!-- 启动核对：控制库 × 集群库 是否同一演练号的一对。
+       服务端直出首屏内容，app.js 随后用 /api/state.boot 动态刷新。 -->
+  <section id="boot-panel" class="boot-panel mode-{{ boot.mode }}" data-mode="{{ boot.mode }}">
+    <div class="boot-head">
+      <div class="boot-icon" aria-hidden="true">
+        {% if boot.mode == 'ready' %}✅{% elif boot.mode == 'pairable' %}🔗{% else %}⛔{% endif %}
+      </div>
+      <div class="boot-head-text">
+        <h2>
+          启动核对 · 控制库与集群库能否一起用
+          <span class="boot-badge {{ boot.mode }}">{{ boot.status_text }}</span>
+        </h2>
+        <p class="boot-msg">{{ boot.message }}</p>
+        {% if boot.advice %}<p class="boot-advice">👉 {{ boot.advice }}</p>{% endif %}
+        {% if boot.startup_note %}<p class="boot-note">🕒 {{ boot.startup_note }}</p>{% endif %}
+      </div>
+      <div class="boot-actions">
+        <button class="btn ghost" onclick="loadState()">🔄 重新检测</button>
+        {% if boot.can_pair %}
+        <button class="btn primary" onclick="pairDrill()">🔗 确认配对（原地补同一个演练号）</button>
+        {% endif %}
+        <button class="btn danger-outline" onclick="resetDrill()">重置两库…</button>
+      </div>
+    </div>
+    <div class="boot-sides">
+      {% for s in boot.sides %}
+      <div class="boot-side {{ s.file_state }}{% if s.file_state == 'ok' and not s.schema_complete %} schema-bad{% endif %}">
+        <div class="boot-side-title">{{ s.label }}</div>
+        <div class="boot-kv"><span>文件路径</span><code class="mono" title="{{ s.path }}">{{ s.path }}</code></div>
+        <div class="boot-kv"><span>文件状态</span><b>{{ s.file_state_text }}</b></div>
+        {% if s.file_state == 'ok' %}
+        <div class="boot-kv">
+          <span>表结构</span>
+          {% if s.schema_complete %}<b class="ok-text">完整</b>
+          {% else %}<b class="bad-text">不完整：{{ s.missing_schema | join('；') }}</b>{% endif %}
+        </div>
+        <div class="boot-kv">
+          <span>演练号</span>
+          {% if s.drill_id %}<code class="mono drill-id">{{ s.drill_id }}</code>
+          {% else %}<b class="warn-text">无编号{% if s.schema_complete %}（旧库，可配对）{% endif %}</b>{% endif %}
+        </div>
+        {% if s.counts %}
+        <div class="boot-kv boot-counts"><span>存量数据</span><span class="muted">
+          {% if s.role == 'control' %}
+            班次 {{ s.counts.shifts if s.counts.shifts is not none else '—' }} ·
+            事件 {{ s.counts.events if s.counts.events is not none else '—' }} ·
+            尝试 {{ s.counts.attempts if s.counts.attempts is not none else '—' }}
+          {% else %}
+            Job {{ s.counts.jobs if s.counts.jobs is not none else '—' }} ·
+            运行中 {{ s.counts.running_jobs if s.counts.running_jobs is not none else '—' }}
+          {% endif %}
+        </span></div>
+        {% endif %}
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    <script id="boot-initial" type="application/json">{{ boot | tojson }}</script>
+  </section>
+
   <section class="panel controls">
     <div class="control-group">
       <span class="cg-title">① 推进时钟</span>
       <div class="btn-row">
-        <button class="btn" onclick="advance(30)">+30 秒</button>
-        <button class="btn" onclick="advance(60)">+1 分钟</button>
-        <button class="btn" onclick="advance(180)">+3 分钟</button>
-        <button class="btn" onclick="advance(600)">+10 分钟</button>
+        <button class="btn drill-write-btn" onclick="advance(30)">+30 秒</button>
+        <button class="btn drill-write-btn" onclick="advance(60)">+1 分钟</button>
+        <button class="btn drill-write-btn" onclick="advance(180)">+3 分钟</button>
+        <button class="btn drill-write-btn" onclick="advance(600)">+10 分钟</button>
         <span class="custom-advance">
           <input id="advance-min" type="number" min="1" max="1440" value="2" aria-label="自定义分钟">
-          <button class="btn" onclick="advanceCustom()">推进 N 分钟</button>
+          <button class="btn drill-write-btn" onclick="advanceCustom()">推进 N 分钟</button>
         </span>
       </div>
     </div>
     <div class="control-group">
       <span class="cg-title">② 调度 / 查回</span>
       <div class="btn-row">
-        <button class="btn primary" onclick="runScheduling()">▶ 立即触发调度（全部备份库）</button>
-        <button class="btn" title="同时发出 10 个调度请求，验证每班最多一个 Job" onclick="concurrentRuns(10)">⚡ 并发触发 ×10</button>
-        <button class="btn warn-outline" onclick="reconcile()">⟲ 一键查回所有丢失回执</button>
+        <button class="btn primary drill-write-btn" onclick="runScheduling()">▶ 立即触发调度（全部备份库）</button>
+        <button class="btn drill-write-btn" title="同时发出 10 个调度请求，验证每班最多一个 Job" onclick="concurrentRuns(10)">⚡ 并发触发 ×10</button>
+        <button class="btn warn-outline drill-write-btn" onclick="reconcile()">⟲ 一键查回所有丢失回执</button>
         <button class="btn danger-outline" onclick="resetDrill()">重置演练</button>
         <button class="btn ghost" onclick="loadState()">刷新</button>
       </div>

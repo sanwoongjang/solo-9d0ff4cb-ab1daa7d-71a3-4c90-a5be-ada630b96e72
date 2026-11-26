@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .cluster import ClusterDB, ReceiptLost, RepoOccupied
 from .config import (
@@ -25,6 +26,13 @@ from .config import (
     LOOKAHEAD_SEC,
     MAKEUP_WINDOW_SEC,
     SHIFT_INTERVAL_SEC,
+)
+from .coord import CoordLock, coord_lock_for
+from .pairing import (
+    COORD_LOCK_NAME,
+    MODE_READY,
+    BootManager,
+    PairNotReady,
 )
 from .store import Store
 
@@ -56,11 +64,87 @@ class Engine:
         control_path: str | Path = CONTROL_DB_PATH,
         cluster_path: str | Path = CLUSTER_DB_PATH,
     ):
-        self.store = Store(control_path)
-        self.cluster = ClusterDB(cluster_path)
-        self.store.init_schema()
-        self.cluster.init_schema()
-        self._ensure_all_shifts()
+        self.control_path = Path(control_path)
+        self.cluster_path = Path(cluster_path)
+        self.store = Store(self.control_path)
+        self.cluster = ClusterDB(self.cluster_path)
+
+        # 双库协调锁（与 drill.db 同目录的隐藏锁文件，绝不删除）
+        lock_path = self.control_path.parent / COORD_LOCK_NAME
+        self.coord: CoordLock = coord_lock_for(lock_path)
+        self.boot = BootManager(self.control_path, self.cluster_path, self.coord)
+
+        # 启动核对 + 崩溃恢复 / 空卷首启引导。
+        # 只有 ready 时才允许做 schema 幂等补齐与班次生成；
+        # blocked / pairable 时绝不能借初始化之名创建或缺号写入任何库。
+        self.boot_report = self.boot.startup()
+        if self.boot_report.get("ready"):
+            with self.coord.write():
+                self.store.init_schema()
+                self.cluster.init_schema()
+            self._ensure_all_shifts()
+
+    # ------------------------------------------------------------ pair gate
+    @contextmanager
+    def guarded_write(self) -> Iterator[dict[str, Any]]:
+        """所有演练写操作的统一闸门：
+
+        持有跨进程共享锁期间重新只读体检；只有两库是完整配好的一对才放行。
+        配对/重置持排他锁，因此本区间内它们不可能删库/改号，
+        从根本上消除“检查完再被换卷/重置”的 TOCTOU 窗口。
+        """
+        with self.coord.read():
+            report = self.boot.inspect()
+            if report.get("mode") != MODE_READY or not report.get("ready"):
+                raise PairNotReady(report)
+            yield report
+
+    def require_ready(self) -> dict[str, Any]:
+        """Web 层 before_request 的快速兜底核对（不长期持锁）。"""
+        return self.boot.require_ready()
+
+    # 语义化别名，便于不同调用/核对脚本按习惯命名
+    def startup_check(self) -> dict[str, Any]:
+        return self.boot.inspect()
+
+    boot_check = startup_check
+    pair_status = startup_check
+
+    def confirm_pair(self) -> dict[str, Any]:
+        return self.pair_drills()
+
+    pair = confirm_pair
+
+    def pair_drills(self) -> dict[str, Any]:
+        """值班员确认：把两份无号完整旧库原地配成一对。"""
+        rep = self.boot.pair_existing()  # 内部持排他锁，含 marker 崩溃前滚
+        with self.coord.write():
+            self._ensure_all_shifts()
+            now = self.store.get_sim_now()
+            conn = self.store.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self.store.add_event(
+                    conn,
+                    sim_ts=now,
+                    level="success",
+                    message=(
+                        f"值班员已确认旧卷配对：新演练号 {rep.get('drill_id') or rep.get('paired_drill_id')} "
+                        "已原地写入控制库与集群库，原有班次与 Job 全部保留"
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+            state = self._state_unlocked()
+        return {"ok": True, "boot": rep, "drill_id": rep.get("drill_id")
+                or rep.get("paired_drill_id"), "state": state}
 
     # ------------------------------------------------------------------ utils
     def _ensure_shifts_locked(
@@ -104,6 +188,7 @@ class Engine:
 
     # ------------------------------------------------------------- clock/fault
     def advance_clock(self, seconds: int) -> dict[str, Any]:
+        # 参数校验放在闸门前，非法入参仍返回 400
         try:
             seconds = int(seconds)
         except (TypeError, ValueError):
@@ -112,7 +197,10 @@ class Engine:
             raise ValidationError("只能向前推进正整数秒")
         if seconds > 24 * 3600:
             raise ValidationError("单次最多推进 86400 秒")
+        with self.guarded_write():
+            return self._advance_clock_impl(seconds)
 
+    def _advance_clock_impl(self, seconds: int) -> dict[str, Any]:
         conn = self.store.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -140,9 +228,13 @@ class Engine:
             raise
         finally:
             conn.close()
-        return self.state()
+        return self._state_unlocked()
 
     def set_fault(self, repo_id: str, armed: bool) -> dict[str, Any]:
+        with self.guarded_write():
+            return self._set_fault_impl(repo_id, armed)
+
+    def _set_fault_impl(self, repo_id: str, armed: bool) -> dict[str, Any]:
         repos = {r["id"]: r for r in self.store.list_repos()}
         if repo_id not in repos:
             raise NotFound(f"未知备份库 {repo_id}")
@@ -171,10 +263,14 @@ class Engine:
             conn.execute("COMMIT")
         finally:
             conn.close()
-        return self.state()
+        return self._state_unlocked()
 
     # ------------------------------------------------------------- scheduling
     def run_scheduling(self, repo_id: str | None = None) -> dict[str, Any]:
+        with self.guarded_write():
+            return self._run_scheduling_impl(repo_id)
+
+    def _run_scheduling_impl(self, repo_id: str | None = None) -> dict[str, Any]:
         """执行一轮调度。并发调用由控制库 BEGIN IMMEDIATE 串行化。"""
         summary: dict[str, Any] = {
             "created": [],
@@ -398,7 +494,7 @@ class Engine:
         finally:
             conn.close()
 
-        summary["state"] = self.state()
+        summary["state"] = self._state_unlocked()
         return summary
 
     # ------------------------------------------------------------- lookup
@@ -445,6 +541,10 @@ class Engine:
         return {"shift_id": s["id"], "found": True, "job_id": job["job_id"], "was_skipped": was_skipped}
 
     def lookup_shift(self, shift_id: int) -> dict[str, Any]:
+        with self.guarded_write():
+            return self._lookup_shift_impl(shift_id)
+
+    def _lookup_shift_impl(self, shift_id: int) -> dict[str, Any]:
         conn = self.store.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -469,10 +569,14 @@ class Engine:
             raise
         finally:
             conn.close()
-        result["state"] = self.state()
+        result["state"] = self._state_unlocked()
         return result
 
     def reconcile_lost_receipts(self) -> dict[str, Any]:
+        with self.guarded_write():
+            return self._reconcile_impl()
+
+    def _reconcile_impl(self) -> dict[str, Any]:
         """一键查回所有 pending_lost_receipt=1 的班次（含已跳过的）。"""
         recovered: list[dict[str, Any]] = []
         not_found: list[int] = []
@@ -512,12 +616,17 @@ class Engine:
             raise
         finally:
             conn.close()
-        return {"recovered": recovered, "not_found": not_found, "state": self.state()}
+        return {"recovered": recovered, "not_found": not_found,
+                "state": self._state_unlocked()}
 
     # ------------------------------------------------------------------ jobs
     def finish_job(self, job_id: str, result: str = "SUCCEEDED") -> dict[str, Any]:
         if result not in ("SUCCEEDED", "FAILED"):
             raise ValidationError("result 只能是 SUCCEEDED 或 FAILED")
+        with self.guarded_write():
+            return self._finish_job_impl(job_id, result)
+
+    def _finish_job_impl(self, job_id: str, result: str = "SUCCEEDED") -> dict[str, Any]:
         before = self.cluster.get_job(job_id)
         if before is None:
             raise NotFound(f"集群 Job {job_id} 不存在")
@@ -545,40 +654,74 @@ class Engine:
             conn.execute("COMMIT")
         finally:
             conn.close()
-        return {"job": job, "state": self.state()}
+        return {"job": job, "state": self._state_unlocked()}
 
     # ------------------------------------------------------------------ reset
     def reset(self) -> dict[str, Any]:
-        """删除两个 SQLite 库并重建初始演练（主要给反复演练/自动化测试用）。"""
-        for p in (
-            Path(self.store.path),
-            Path(self.store.path + "-wal"),
-            Path(self.store.path + "-shm"),
-            Path(self.cluster.path),
-            Path(self.cluster.path + "-wal"),
-            Path(self.cluster.path + "-shm"),
-        ):
+        """删除两个 SQLite 库并重建为一对同号新库（正常重置路径）。
+
+        实际的 marker / 删文件 / 建同号库逻辑在 BootManager.force_reset，
+        全程持跨进程排他协调锁；中途被杀也能在下次启动按 reset marker 前滚。
+        """
+        rep = self.boot.force_reset()
+        with self.coord.write():
+            self._ensure_all_shifts()
+            now = self.store.get_sim_now()
+            conn = self.store.connect()
             try:
-                p.unlink()
-            except FileNotFoundError:
-                pass
-        self.store.init_schema()
-        self.cluster.init_schema()
-        self._ensure_all_shifts()
-        now = self.store.get_sim_now()
-        conn = self.store.connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            self.store.add_event(
-                conn, sim_ts=now, level="info", message="演练环境已重置，模拟时钟回到初始锚点"
-            )
-            conn.execute("COMMIT")
-        finally:
-            conn.close()
-        return self.state()
+                conn.execute("BEGIN IMMEDIATE")
+                self.store.add_event(
+                    conn,
+                    sim_ts=now,
+                    level="info",
+                    message=(
+                        "演练环境已重置：两个库删除后重建并写入同一个新演练号 "
+                        f"{rep.get('reset_drill_id')}，模拟时钟回到初始锚点"
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+            return self._state_unlocked()
 
     # ------------------------------------------------------------------ state
     def state(self) -> dict[str, Any]:
+        # 读 state 也走共享协调锁：不会读到“重置删库换到一半”的中间态
+        with self.coord.read():
+            return self._state_unlocked()
+
+    def _state_unlocked(self) -> dict[str, Any]:
+        """组装页面状态。调用方必须已持有 coord 共享/排他锁。"""
+        boot = self.boot.inspect()
+        if not boot.get("ready"):
+            # 缺库/错号/待配对时绝不能再按完整 schema 查询，否则 /api/state
+            # 会 500，首页反而无法说明原因。返回降级状态 + 完整体检报告。
+            return {
+                "ok": True,
+                "pair_ready": False,
+                "boot": boot,
+                "server_time_real": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "sim_now_ts": None,
+                "interval_sec": SHIFT_INTERVAL_SEC,
+                "window_sec": MAKEUP_WINDOW_SEC,
+                "anchor_ts": ANCHOR_TS,
+                "stats": {
+                    "created": 0, "waiting": 0, "skipped": 0, "upcoming": 0,
+                    "running_jobs": 0, "lost_receipt": 0,
+                },
+                "repos": [],
+                "shifts": [],
+                "running_jobs": [],
+                "recent_jobs": [],
+                "events": [],
+            }
+
         now = self.store.get_sim_now()
         repo_rows = self.store.list_repos()
         repos: list[dict[str, Any]] = []
@@ -647,6 +790,8 @@ class Engine:
 
         return {
             "ok": True,
+            "pair_ready": True,
+            "boot": boot,
             "server_time_real": time.strftime("%Y-%m-%d %H:%M:%S"),
             "sim_now_ts": now,
             "interval_sec": SHIFT_INTERVAL_SEC,

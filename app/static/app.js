@@ -54,8 +54,18 @@ async function api(path, body) {
   try { data = await res.json(); } catch (e) { /* ignore */ }
   if (!res.ok || !data || data.ok === false) {
     const msg = (data && data.message) ? data.message : `请求失败 HTTP ${res.status}`;
+    // 409 pair_not_ready：立刻用服务端报告刷新启动核对面板
+    if (data && data.boot) {
+      if (!STATE) STATE = {};
+      STATE.boot = data.boot;
+      STATE.pair_ready = false;
+      renderBoot();
+      syncWriteGate();
+    }
     toast(msg, true);
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.data = data;
+    throw err;
   }
   if (data.state) { STATE = data.state; render(); }
   return data;
@@ -90,9 +100,35 @@ window.toggleFault = (repoId, checked) =>
   api("/api/faults/lost-receipt", { repo_id: repoId, armed: checked }).catch(() => loadState());
 
 window.resetDrill = async () => {
-  if (!confirm("确定清空两个 SQLite 库并重置整个演练？此操作不可撤销。")) return;
-  await api("/api/drill/reset", {});
-  toast("演练已重置");
+  if (!confirm(
+    "确定重置？\n\n" +
+    "服务端会删除 drill.db 与 cluster.db（含 -wal/-shm）并重建一对新库，" +
+    "两库写入同一个新演练号，时钟回到初始 10:00。\n\n" +
+    "若当前是“错挂/编号不一致”状态，请先确认已不需要这两份旧库中的数据，再点确定。"
+  )) return;
+  try {
+    const data = await api("/api/drill/reset", {});
+    toast("两库已重置并写入同一个新演练号：" +
+      ((data.state && data.state.boot && data.state.boot.drill_id) || ""));
+    await loadState();
+  } catch (e) {
+    await loadState();
+  }
+};
+
+window.pairDrill = async () => {
+  if (!confirm(
+    "确认把这两份“结构完整但都没有演练号”的旧库配成一对？\n\n" +
+    "系统会生成同一个新演练号，分别原地写入 drill.db(meta) 与 " +
+    "cluster.db(cluster_meta)；不会删除文件或重建表，已有班次、事件和集群 Job 全部保留。"
+  )) return;
+  try {
+    const data = await api("/api/drill/pair", { confirm: true });
+    toast("配对完成，共同演练号：" + (data.drill_id || ""));
+    await loadState();
+  } catch (e) {
+    await loadState();
+  }
 };
 
 window.concurrentRuns = async (n) => {
@@ -291,8 +327,80 @@ function renderClock() {
     fmtDT(STATE.sim_now_ts).slice(0, 10) + "（UTC+8 模拟时间）";
 }
 
+function bootSideHtml(s) {
+  let detail = "";
+  if (s.file_state === "ok") {
+    const schema = s.schema_complete
+      ? '<b class="ok-text">完整</b>'
+      : `<b class="bad-text">不完整：${esc((s.missing_schema || []).join("；"))}</b>`;
+    const drill = s.drill_id
+      ? `<code class="mono drill-id">${esc(s.drill_id)}</code>`
+      : `<b class="warn-text">无编号${s.schema_complete ? "（旧库，可配对）" : ""}</b>`;
+    let counts = "";
+    if (s.counts) {
+      if (s.role === "control") {
+        counts = `班次 ${s.counts.shifts ?? "—"} · 事件 ${s.counts.events ?? "—"} · 尝试 ${s.counts.attempts ?? "—"}`;
+      } else {
+        counts = `Job ${s.counts.jobs ?? "—"} · 运行中 ${s.counts.running_jobs ?? "—"}`;
+      }
+    }
+    detail = `
+      <div class="boot-kv"><span>表结构</span><span>${schema}</span></div>
+      <div class="boot-kv"><span>演练号</span><span>${drill}</span></div>
+      ${counts ? `<div class="boot-kv boot-counts"><span>存量数据</span><span class="muted">${esc(counts)}</span></div>` : ""}`;
+  }
+  return `
+    <div class="boot-side file-${esc(s.file_state || "unknown")}">
+      <div class="boot-side-title">${esc(s.label)}</div>
+      <div class="boot-kv"><span>文件路径</span><code class="mono" title="${esc(s.path)}">${esc(s.path)}</code></div>
+      <div class="boot-kv"><span>文件状态</span><b>${esc(s.file_state_text || s.file_state || "未知")}</b></div>
+      ${detail}
+    </div>`;
+}
+
+function renderBoot() {
+  const el = document.getElementById("boot-panel");
+  if (!el || !STATE || !STATE.boot) return;
+  const b = STATE.boot;
+  el.className = `boot-panel mode-${esc(b.mode)}`;
+  el.dataset.mode = b.mode;
+  const icon = b.mode === "ready" ? "✅" : (b.mode === "pairable" ? "🔗" : "⛔");
+  const pairBtn = b.can_pair
+    ? '<button class="btn primary" onclick="pairDrill()">🔗 确认配对（原地补同一个演练号）</button>'
+    : "";
+  const note = b.startup_note ? `<p class="boot-note">🕒 ${esc(b.startup_note)}</p>` : "";
+  el.innerHTML = `
+    <div class="boot-head">
+      <div class="boot-icon" aria-hidden="true">${icon}</div>
+      <div class="boot-head-text">
+        <h2>启动核对 · 控制库与集群库能否一起用
+          <span class="boot-badge ${esc(b.mode)}">${esc(b.status_text || "")}</span>
+        </h2>
+        <p class="boot-msg">${esc(b.message || "")}</p>
+        ${b.advice ? `<p class="boot-advice">👉 ${esc(b.advice)}</p>` : ""}
+        ${note}
+      </div>
+      <div class="boot-actions">
+        <button class="btn ghost" onclick="loadState()">🔄 重新检测</button>
+        ${pairBtn}
+        <button class="btn danger-outline" onclick="resetDrill()">重置两库…</button>
+      </div>
+    </div>
+    <div class="boot-sides">${(b.sides || []).map(bootSideHtml).join("")}</div>`;
+}
+
+function syncWriteGate() {
+  const ready = !!(STATE && STATE.boot && STATE.boot.mode === "ready");
+  document.body.classList.toggle("pair-blocked", !ready);
+  document.querySelectorAll(".drill-write-btn").forEach((btn) => {
+    btn.disabled = !ready;
+    btn.title = ready ? "" : "双库尚未配成同一演练号的完整一对，服务端已拒绝演练写操作；请先按顶部“启动核对”处理";
+  });
+}
+
 function render() {
   if (!STATE) return;
+  renderBoot();
   renderClock();
   renderRepos();
   renderTabs();
@@ -301,6 +409,7 @@ function render() {
   renderShifts();
   renderClusterJobs();
   renderEvents();
+  syncWriteGate();
 }
 
 loadState();
